@@ -31,7 +31,7 @@ USER_AGENT = "Elektriagent/1.0 (+https://github.com/neogto-jpg/Elektriagent)"
 
 # Scheduled mode (hourly GitHub Actions runs), in Tallinn local time.
 # Nord Pool publishes tomorrow's prices around 13:45 Estonian time.
-FIRST_CHECK_HOUR = 14  # earlier runs (incl. ones GitHub delayed past midnight) do nothing
+FIRST_CHECK_HOUR = 14  # earlier runs (e.g. delayed past midnight) catch up on today's prices
 GIVE_UP_HOUR = 21  # from this hour on, missing prices trigger a "not available" alert
 
 
@@ -302,7 +302,7 @@ def not_available_message(day: date) -> dict:
         "message": f"Could not get day-ahead prices for {day} from Nord Pool or Elering. "
         "Check the GitHub Actions log.",
         "priority": 4,
-        "tags": ["x", day_tag(day)],
+        "tags": ["x", day_tag(day) + "-missing"],
     }
 
 
@@ -316,16 +316,16 @@ def day_tag(day: date) -> str:
     return f"ee-{day.isoformat()}"
 
 
-def already_sent(day: date, cfg: Config) -> bool:
-    """True if the topic already has a notification for this day.
+def already_sent(tag: str, cfg: Config) -> bool:
+    """True if the topic has a notification with this tag in ntfy's cache.
 
-    ntfy.sh keeps messages for 12 hours, which covers one afternoon of
-    hourly runs. If the check fails we assume nothing was sent: a rare
-    duplicate is better than a missed day.
+    ntfy.sh keeps messages for 12 hours, so this only backs up the sent-days
+    file (see load_sent_days). If the check fails we assume nothing was
+    sent: a rare duplicate is better than a missed day.
     """
     if not cfg.ntfy_topic:
         return False
-    query = urllib.parse.urlencode({"poll": "1", "since": "12h", "tags": day_tag(day)})
+    query = urllib.parse.urlencode({"poll": "1", "since": "12h", "tags": tag})
     url = f"{cfg.ntfy_server.rstrip('/')}/{urllib.parse.quote(cfg.ntfy_topic)}/json?{query}"
     headers = {"User-Agent": USER_AGENT}
     if cfg.ntfy_token:
@@ -337,6 +337,27 @@ def already_sent(day: date, cfg: Config) -> bool:
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"Could not check earlier notifications: {exc}", file=sys.stderr)
         return False
+
+
+def load_sent_days(path: str | None) -> set[date]:
+    """Days already notified, from a small file kept between GitHub runs."""
+    if not path or not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        return {date.fromisoformat(line.strip()) for line in f if line.strip()}
+
+
+def record_sent_day(path: str | None, day: date) -> None:
+    if not path:
+        return
+    days = sorted(load_sent_days(path) | {day})[-60:]
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(f"{d.isoformat()}\n" for d in days))
+    # Tell the workflow to save the updated file.
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("sent=true\n")
 
 
 def send_ntfy(payload: dict, cfg: Config) -> None:
@@ -372,8 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--scheduled",
         action="store_true",
-        help="hourly-run mode: send tomorrow's prices once per day, no waiting (used by GitHub Actions)",
+        help="scheduled-run mode: send each day's prices once, no waiting (used by GitHub Actions)",
     )
+    parser.add_argument("--state-file", help="file remembering which days were already sent (scheduled mode)")
     args = parser.parse_args(argv)
 
     cfg = Config.from_env()
@@ -382,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.scheduled:
-        return run_scheduled(cfg, args.dry_run)
+        return run_scheduled(cfg, args.dry_run, state_file=args.state_file)
 
     day = args.date or (datetime.now(TALLINN).date() + timedelta(days=1))
     deadline = time.monotonic() + args.wait_minutes * 60
@@ -399,33 +421,46 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def run_scheduled(cfg: Config, dry_run: bool, now: datetime | None = None) -> int:
-    """One of several hourly runs: send tomorrow's prices once, as soon as they are out.
+def run_scheduled(
+    cfg: Config, dry_run: bool, now: datetime | None = None, state_file: str | None = None
+) -> int:
+    """One of several scheduled runs: send each day's prices exactly once.
 
-    GitHub can start scheduled runs hours late, so each run decides from the
-    current Tallinn time what (if anything) to do instead of trusting that it
-    runs at the scheduled time.
+    GitHub often starts scheduled runs many hours late (or drops them), so
+    each run works out from the current Tallinn time what to do:
+    - from 14:00, tomorrow's prices (published around 13:45);
+    - before 14:00, today's prices, if the runs meant for yesterday afternoon
+      never got to send them (catch-up).
     """
     now = now or datetime.now(TALLINN)
-    if now.hour < FIRST_CHECK_HOUR:
-        print(f"{now:%H:%M} Tallinn time is before {FIRST_CHECK_HOUR}:00; nothing to do.")
-        return 0
+    catch_up = now.hour < FIRST_CHECK_HOUR
+    day = now.date() if catch_up else now.date() + timedelta(days=1)
 
-    day = now.date() + timedelta(days=1)
-    if already_sent(day, cfg):
+    if day in load_sent_days(state_file) or already_sent(day_tag(day), cfg):
         print(f"Notification for {day} already sent; nothing to do.")
         return 0
 
     if (result := get_prices(day)) is not None:
         prices, source = result
-        deliver(build_message(day, to_hours(prices), source, cfg), cfg, dry_run)
+        payload = build_message(day, to_hours(prices), source, cfg)
+        if catch_up:
+            payload["title"] = "Today · " + payload["title"]
+        deliver(payload, cfg, dry_run)
+        if not dry_run:
+            record_sent_day(state_file, day)
         return 0
 
-    if now.hour >= GIVE_UP_HOUR:
-        deliver(not_available_message(day), cfg, dry_run)
+    if catch_up:
+        print(f"Could not get today's ({day}) prices for the catch-up message.", file=sys.stderr)
         return 1
 
-    print(f"Prices for {day} not published yet; the next hourly run will retry.")
+    if now.hour >= GIVE_UP_HOUR:
+        missing = not_available_message(day)
+        if not already_sent(missing["tags"][-1], cfg):
+            deliver(missing, cfg, dry_run)
+        return 1
+
+    print(f"Prices for {day} not published yet; the next run will retry.")
     return 0
 
 

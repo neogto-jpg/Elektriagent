@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
@@ -130,24 +132,54 @@ class AnalysisTest(unittest.TestCase):
 
 
 class ScheduledRunTest(unittest.TestCase):
-    def run_at(self, hour, *, sent=False, prices=True, day=9, minute=0):
-        now = datetime(2026, 11, day, hour, minute, tzinfo=pa.TALLINN)
-        tomorrow = now.date() + timedelta(days=1)
-        start, _ = pa.local_day_bounds(tomorrow)
-        result = ({start + timedelta(hours=i): 80.0 for i in range(24)}, "Nord Pool") if prices else None
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, ".state", "sent-days.txt")
+
+    def run_at(self, hour, *, sent=False, prices=True, day=9, minute=0, month=11, state=None):
+        now = datetime(2026, month, day, hour, minute, tzinfo=pa.TALLINN)
+        result = None
+        if prices:
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)  # content irrelevant here
+            result = ({start + timedelta(hours=i): 80.0 for i in range(24)}, "Nord Pool")
         cfg = pa.Config(ntfy_topic="t")
         with mock.patch.object(pa, "already_sent", return_value=sent) as sent_mock, \
              mock.patch.object(pa, "get_prices", return_value=result) as get_mock, \
-             mock.patch.object(pa, "deliver") as deliver_mock:
-            code = pa.run_scheduled(cfg, dry_run=False, now=now)
+             mock.patch.object(pa, "deliver") as deliver_mock, \
+             mock.patch.dict("os.environ", {}, clear=True):
+            code = pa.run_scheduled(cfg, dry_run=False, now=now, state_file=state)
         return code, sent_mock, get_mock, deliver_mock
 
-    def test_run_delayed_past_midnight_does_nothing(self):
-        # The 2026-11-09 job started at 00:57 on the 10th and asked for the 11th.
-        code, _, get_mock, deliver_mock = self.run_at(0, minute=57, day=10)
+    def test_run_delayed_past_midnight_catches_up_with_today(self):
+        # GitHub started the 2026-12-09 runs at 00:28 on the 9th and 03:34 on
+        # the 10th; those must still deliver the day's prices.
+        code, _, get_mock, deliver_mock = self.run_at(3, minute=34, day=10, month=12)
+        self.assertEqual(code, 0)
+        get_mock.assert_called_once_with(date(2026, 12, 10))
+        payload = deliver_mock.call_args.args[0]
+        self.assertTrue(payload["title"].startswith("Today · "))
+        self.assertIn("ee-2026-12-10", payload["tags"])
+
+    def test_sent_days_file_prevents_duplicates(self):
+        code, _, _, deliver_mock = self.run_at(16, state=self.state)  # sends 2026-11-10
+        self.assertEqual(code, 0)
+        deliver_mock.assert_called_once()
+        with open(self.state) as f:
+            self.assertEqual(f.read(), "2026-11-10\n")
+        # Next morning's late run must not resend 2026-11-10, even after
+        # ntfy's 12 h cache has forgotten it.
+        code, _, get_mock, deliver_mock = self.run_at(11, day=10, state=self.state)
         self.assertEqual(code, 0)
         get_mock.assert_not_called()
         deliver_mock.assert_not_called()
+
+    def test_record_sets_github_output(self):
+        out = os.path.join(self.tmp.name, "out")
+        with mock.patch.dict("os.environ", {"GITHUB_OUTPUT": out}):
+            pa.record_sent_day(self.state, date(2026, 12, 10))
+        with open(out) as f:
+            self.assertEqual(f.read(), "sent=true\n")
 
     def test_sends_tomorrow_once_prices_are_out(self):
         code, _, get_mock, deliver_mock = self.run_at(16)
@@ -172,7 +204,8 @@ class ScheduledRunTest(unittest.TestCase):
         self.assertEqual(code, 1)
         payload = deliver_mock.call_args.args[0]
         self.assertIn("not available", payload["title"])
-        self.assertIn("ee-2026-11-10", payload["tags"])
+        # Separate tag, so the next morning's catch-up still sends the prices.
+        self.assertIn("ee-2026-11-10-missing", payload["tags"])
 
     def test_already_sent_reads_ntfy_cache(self):
         cfg = pa.Config(ntfy_topic="my-topic")
@@ -180,7 +213,7 @@ class ScheduledRunTest(unittest.TestCase):
         fake = mock.MagicMock()
         fake.__enter__.return_value.read.return_value = body
         with mock.patch.object(pa.urllib.request, "urlopen", return_value=fake) as urlopen:
-            self.assertTrue(pa.already_sent(date(2026, 11, 10), cfg))
+            self.assertTrue(pa.already_sent("ee-2026-11-10", cfg))
         url = urlopen.call_args.args[0].full_url
         self.assertIn("/my-topic/json?", url)
         self.assertIn("tags=ee-2026-11-10", url)
@@ -188,7 +221,7 @@ class ScheduledRunTest(unittest.TestCase):
     def test_already_sent_false_on_error(self):
         cfg = pa.Config(ntfy_topic="my-topic")
         with mock.patch.object(pa.urllib.request, "urlopen", side_effect=pa.urllib.error.URLError("down")):
-            self.assertFalse(pa.already_sent(date(2026, 11, 10), cfg))
+            self.assertFalse(pa.already_sent("ee-2026-11-10", cfg))
 
 
 if __name__ == "__main__":

@@ -3,12 +3,18 @@ name: Daily EE price check
 on:
   schedule:
     # Hourly, 11:23-20:23 UTC (about 14:00-23:00 Tallinn time). GitHub often
-    # starts scheduled runs late, sometimes by hours, so several runs are
-    # scheduled: the first one after prices are published sends the message,
-    # later ones see it was already sent and do nothing.
+    # starts scheduled runs many hours late or drops them, so several are
+    # scheduled and each works out from the Tallinn time what to send (see
+    # run_scheduled in price_agent.py). For exact timing, also trigger this
+    # workflow from an external cron with mode=scheduled (see README).
     - cron: "23 11-20 * * *"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "send-now: always send (for testing). scheduled: send each day once (for external cron)"
+        type: choice
+        options: [send-now, scheduled]
+        default: send-now
       date:
         description: "Delivery day YYYY-MM-DD (empty = tomorrow)"
         required: false
@@ -30,7 +36,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Remembers which days were already sent; GitHub keeps it between runs.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: sent-days-${{ github.run_id }}
+          restore-keys: sent-days-
+
       - name: Check prices and notify
+        id: agent
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
@@ -41,13 +55,20 @@ jobs:
           CHEAP_BLOCK_HOURS: ${{ vars.CHEAP_BLOCK_HOURS }}
           SHOW_HOURLY: ${{ vars.SHOW_HOURLY }}
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
           INPUT_DATE: ${{ inputs.date }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          args=(--scheduled)
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          args=(--scheduled --state-file .state/sent-days.txt)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MODE" != "scheduled" ]; then
             args=(--wait-minutes 0)  # manual runs: answer right away, always send
             [ -n "$INPUT_DATE" ] && args+=(--date "$INPUT_DATE")
             [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
           fi
           python3 price_agent.py "${args[@]}"
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.agent.outputs.sent == 'true'
+        with:
+          path: .state
+          key: sent-days-${{ github.run_id }}
