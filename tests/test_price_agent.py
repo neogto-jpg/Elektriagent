@@ -151,15 +151,13 @@ class ScheduledRunTest(unittest.TestCase):
             code = pa.run_scheduled(cfg, dry_run=False, now=now, state_file=state)
         return code, sent_mock, get_mock, deliver_mock
 
-    def test_run_delayed_past_midnight_catches_up_with_today(self):
-        # GitHub started the 2026-12-09 runs at 00:28 on the 9th and 03:34 on
-        # the 10th; those must still deliver the day's prices.
+    def test_morning_run_does_nothing(self):
+        # GitHub often starts the afternoon runs the next morning; those must
+        # not send anything (only tomorrow's prices are ever sent).
         code, _, get_mock, deliver_mock = self.run_at(3, minute=34, day=10, month=12)
         self.assertEqual(code, 0)
-        get_mock.assert_called_once_with(date(2026, 12, 10))
-        payload = deliver_mock.call_args.args[0]
-        self.assertTrue(payload["title"].startswith("Today · "))
-        self.assertIn("ee-2026-12-10", payload["tags"])
+        get_mock.assert_not_called()
+        deliver_mock.assert_not_called()
 
     def test_sent_days_file_prevents_duplicates(self):
         code, _, _, deliver_mock = self.run_at(16, state=self.state)  # sends 2026-11-10
@@ -167,9 +165,9 @@ class ScheduledRunTest(unittest.TestCase):
         deliver_mock.assert_called_once()
         with open(self.state) as f:
             self.assertEqual(f.read(), "2026-11-10\n")
-        # Next morning's late run must not resend 2026-11-10, even after
-        # ntfy's 12 h cache has forgotten it.
-        code, _, get_mock, deliver_mock = self.run_at(11, day=10, state=self.state)
+        # A later run (e.g. the 17:20 backup) must not resend 2026-11-10,
+        # even if ntfy's cache has forgotten it.
+        code, _, get_mock, deliver_mock = self.run_at(17, minute=20, state=self.state)
         self.assertEqual(code, 0)
         get_mock.assert_not_called()
         deliver_mock.assert_not_called()
@@ -199,12 +197,12 @@ class ScheduledRunTest(unittest.TestCase):
         self.assertEqual(code, 0)
         deliver_mock.assert_not_called()
 
-    def test_gives_up_in_the_evening(self):
-        code, _, _, deliver_mock = self.run_at(21, prices=False)
+    def test_gives_up_at_backup_run(self):
+        code, _, _, deliver_mock = self.run_at(17, minute=20, prices=False)
         self.assertEqual(code, 1)
         payload = deliver_mock.call_args.args[0]
         self.assertIn("not available", payload["title"])
-        # Separate tag, so the next morning's catch-up still sends the prices.
+        # Separate tag, so a later run can still send the prices if they appear.
         self.assertIn("ee-2026-11-10-missing", payload["tags"])
 
     def test_already_sent_reads_ntfy_cache(self):

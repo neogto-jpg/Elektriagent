@@ -29,10 +29,11 @@ NORDPOOL_URL = "https://dataportal-api.nordpoolgroup.com/api/DayAheadPriceIndice
 ELERING_URL = "https://dashboard.elering.ee/api/nps/price"
 USER_AGENT = "Elektriagent/1.0 (+https://github.com/neogto-jpg/Elektriagent)"
 
-# Scheduled mode (hourly GitHub Actions runs), in Tallinn local time.
+# Scheduled mode, in Tallinn local time. A daily Claude routine starts the
+# workflow at 14:20 and 17:20; GitHub's own (unreliable) schedule is a backup.
 # Nord Pool publishes tomorrow's prices around 13:45 Estonian time.
-FIRST_CHECK_HOUR = 14  # earlier runs (e.g. delayed past midnight) catch up on today's prices
-GIVE_UP_HOUR = 21  # from this hour on, missing prices trigger a "not available" alert
+FIRST_CHECK_HOUR = 14  # earlier runs do nothing: tomorrow's prices are not out yet
+GIVE_UP_HOUR = 17  # from this hour on, missing prices trigger a "not available" alert
 
 
 @dataclass
@@ -424,35 +425,29 @@ def main(argv: list[str] | None = None) -> int:
 def run_scheduled(
     cfg: Config, dry_run: bool, now: datetime | None = None, state_file: str | None = None
 ) -> int:
-    """One of several scheduled runs: send each day's prices exactly once.
+    """One of several scheduled runs: send tomorrow's prices exactly once.
 
-    GitHub often starts scheduled runs many hours late (or drops them), so
-    each run works out from the current Tallinn time what to do:
-    - from 14:00, tomorrow's prices (published around 13:45);
-    - before 14:00, today's prices, if the runs meant for yesterday afternoon
-      never got to send them (catch-up).
+    Runs can start at any time (GitHub often delays its scheduled runs by
+    many hours), so each run works out from the current Tallinn time what to
+    do. Only tomorrow's prices are ever sent, from 14:00 on; earlier runs
+    do nothing.
     """
     now = now or datetime.now(TALLINN)
-    catch_up = now.hour < FIRST_CHECK_HOUR
-    day = now.date() if catch_up else now.date() + timedelta(days=1)
+    if now.hour < FIRST_CHECK_HOUR:
+        print(f"{now:%H:%M} Tallinn time is before {FIRST_CHECK_HOUR}:00; tomorrow's prices are not out yet.")
+        return 0
 
+    day = now.date() + timedelta(days=1)
     if day in load_sent_days(state_file) or already_sent(day_tag(day), cfg):
         print(f"Notification for {day} already sent; nothing to do.")
         return 0
 
     if (result := get_prices(day)) is not None:
         prices, source = result
-        payload = build_message(day, to_hours(prices), source, cfg)
-        if catch_up:
-            payload["title"] = "Today · " + payload["title"]
-        deliver(payload, cfg, dry_run)
+        deliver(build_message(day, to_hours(prices), source, cfg), cfg, dry_run)
         if not dry_run:
             record_sent_day(state_file, day)
         return 0
-
-    if catch_up:
-        print(f"Could not get today's ({day}) prices for the catch-up message.", file=sys.stderr)
-        return 1
 
     if now.hour >= GIVE_UP_HOUR:
         missing = not_available_message(day)

@@ -5,19 +5,17 @@ prices** from [Nord Pool](https://data.nordpoolgroup.com/auction/day-ahead/price
 and pushes a summary to your phone with [ntfy](https://ntfy.sh). Days with
 large price swings are sent as high-priority alerts.
 
-It runs on GitHub Actions, scheduled hourly from about 14:00 to 23:00
-Tallinn time. Nord Pool publishes tomorrow's prices around 13:45 Estonian
-time; the first run after that sends the notification, and later runs see
-that it was already sent and do nothing. If prices are still missing at 21:00
-you get a "prices not available" notification. If Nord Pool is unreachable
-it falls back to Elering's public API, which republishes the same exchange
-prices.
+The check runs on GitHub Actions. A daily **Claude routine** starts it at
+**14:20 and 17:20 Tallinn time**. Nord Pool publishes tomorrow's prices
+around 13:45 Estonian time, so the 14:20 run normally sends the notification;
+the 17:20 run is a backup and does nothing if the day was already sent. If
+prices are still missing at 17:20 you get a "prices not available"
+notification. If Nord Pool is unreachable it falls back to Elering's public
+API, which republishes the same exchange prices.
 
-GitHub's own scheduler is unreliable: it often drops most of these runs and
-starts the rest many hours late, sometimes after midnight. A run before
-14:00 therefore sends **today's** prices (titled "Today · …") if they were
-never sent, so no day is skipped. For on-time notifications, also set up the
-[external trigger](#reliable-timing-external-trigger) below.
+GitHub's own hourly schedule stays on as a backup, but it is unreliable: it
+often starts runs many hours late, even the next morning. Runs before 14:00
+do nothing, so every notification is about tomorrow.
 
 ## What you get
 
@@ -81,33 +79,19 @@ Add these under **Settings → Secrets and variables → Actions → Variables**
 If you use a protected topic or a self-hosted ntfy server with
 authentication, add an access token as the secret `NTFY_TOKEN`.
 
-## Reliable timing (external trigger)
+## Daily trigger
 
-To get the notification at a fixed time, let a free cron service start the
-workflow instead of relying on GitHub's scheduler. The GitHub schedule stays
-as a backup; the agent never sends the same day twice.
+The Claude routine "Elektriagent daily trigger" (claude.ai → Code →
+Routines) starts the workflow through GitHub's API at 14:20 and 17:20
+Tallinn time. You can pause, edit or delete it there.
 
-1. **Create a GitHub token.** GitHub → Settings → Developer settings →
-   Personal access tokens → *Fine-grained tokens* → *Generate new token*.
-   Repository access: *Only select repositories* → `Elektriagent`.
-   Permissions: **Actions: Read and write**. Choose a long expiry and copy
-   the token.
-2. **Create a job on [cron-job.org](https://cron-job.org)** (free account):
-   - URL: `https://api.github.com/repos/neogto-jpg/Elektriagent/actions/workflows/daily-price-check.yml/dispatches`
-   - Schedule: *Custom*, every day at **14:15, 15:15, 16:15 and 18:15**,
-     time zone **Europe/Tallinn**. Extra runs after the first successful one
-     do nothing.
-   - Advanced → Request method: **POST**
-   - Headers:
-     - `Authorization: Bearer <your token>`
-     - `Accept: application/vnd.github+json`
-     - `Content-Type: application/json`
-   - Request body:
-     `{"ref": "claude/estonia-market-price-tracker-hjp3pb", "inputs": {"mode": "scheduled"}}`
-     (use your default branch name if you rename or merge it).
-   - Use *Test run*: GitHub answers **204** and a new run appears under
-     Actions.
-3. When the token expires, generate a new one and update the header.
+Any other scheduler can do the same job, e.g. [cron-job.org](https://cron-job.org)
+with a fine-grained GitHub token (Actions: Read and write) sending:
+
+- `POST https://api.github.com/repos/neogto-jpg/Elektriagent/actions/workflows/daily-price-check.yml/dispatches`
+- Headers `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`
+- Body `{"ref": "claude/estonia-market-price-tracker-hjp3pb", "inputs": {"mode": "scheduled"}}`
+  (use your default branch name if you rename or merge it).
 
 ## Run locally
 
@@ -125,9 +109,6 @@ python3 -m unittest discover -s tests -t .           # run tests
 - GitHub disables scheduled workflows in **public** repos after 60 days with
   no commits. If that happens, re-enable the workflow in the Actions tab.
   Private repos are not affected.
-- Without the external trigger, GitHub decides when runs happen; the
-  notification can arrive late in the evening, or the next morning as a
-  "Today · …" catch-up.
 - Already-sent days are remembered in a small GitHub Actions cache
   (`sent-days-…` under Actions → Caches). Each notification also carries a
   tag like `ee-2026-11-11` as a backup check.

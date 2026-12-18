@@ -2,11 +2,10 @@ name: Daily EE price check
 
 on:
   schedule:
-    # Hourly, 11:23-20:23 UTC (about 14:00-23:00 Tallinn time). GitHub often
-    # starts scheduled runs many hours late or drops them, so several are
-    # scheduled and each works out from the Tallinn time what to send (see
-    # run_scheduled in price_agent.py). For exact timing, also trigger this
-    # workflow from an external cron with mode=scheduled (see README).
+    # Backup only. A daily Claude routine starts this workflow with
+    # mode=scheduled at 14:20 and 17:20 Tallinn time, because GitHub starts
+    # these runs many hours late or drops them. Each run works out from the
+    # Tallinn time what to do (see run_scheduled in price_agent.py).
     - cron: "23 11-20 * * *"
   workflow_dispatch:
     inputs:
